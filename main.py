@@ -192,8 +192,8 @@ async def analizar(file: UploadFile = File(...)):
         img.save(buf, format="JPEG", quality=80)
 
         resp = client.models.generate_content(
-            model="gemini-2.5-flash",
-            contents=[
+            model="gemini-3.5-flash-lite",
+          contents=[
                 types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg"),
                 "Identifica la pregunta y dime la letra y respuesta correctas.",
             ],

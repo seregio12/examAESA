@@ -10,13 +10,14 @@ from PIL import Image
 
 app = FastAPI()
 
-PROMPT_SISTEMA = """Eres un asistente que lee preguntas de examen tipo test mostradas en una pantalla a través de una cámara.
-Analiza la imagen (puede tener reflejos, inclinación o mostrar más de una pregunta; céntrate en la pregunta principal o más visible en el centro).
+PROMPT_SISTEMA = """Eres un asistente para un examen tipo test de UAS (categoría abierta A1/A2/A3 y escenarios estándar STS-01/STS-02).
+Analiza la imagen de la pantalla captada por la cámara (puede tener reflejos, inclinación o más de una pregunta; céntrate en la pregunta principal).
+Lee el enunciado y las opciones (a, b, c, d) si son visibles, y determina qué letra debe seleccionar el usuario para responder correctamente.
 Responde SIEMPRE en JSON válido con esta estructura exacta:
 {
   "pregunta": "enunciado de la pregunta detectada",
   "letra": "a, b, c o d",
-  "respuesta": "respuesta correcta y breve explicación"
+  "respuesta": "texto de la opción correcta y explicación breve"
 }
 Si no se distingue con claridad, usa "pregunta": "", "letra": "?", "respuesta": "Imagen poco clara"."""
 
@@ -112,14 +113,14 @@ HTML_PAGE = """<!DOCTYPE html>
         const rawText = await r.text();
 
         if (!r.ok) {
-          throw new Error("HTTP " + r.status + ": " + rawText.slice(0, 140));
+          throw new Error("HTTP " + r.status + ": " + rawText.slice(0, 200));
         }
 
         const data = JSON.parse(rawText);
         letraEl.textContent = (data.letra || "?").toUpperCase();
         preguntaEl.textContent = data.pregunta || "No se detectó una pregunta clara";
         respuestaEl.textContent = data.respuesta || "-";
-        estado.textContent = "Actualizado correctamente";
+        estado.textContent = data.error ? ("Detalle: " + data.error) : "Actualizado correctamente";
       } catch (e) {
         estado.textContent = "Error: " + (e.message || e);
       } finally {
@@ -174,31 +175,40 @@ def index():
 
 @app.post("/analizar")
 async def analizar(file: UploadFile = File(...)):
-    api_key = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
-    if not api_key:
-        return {"pregunta": "", "letra": "!", "respuesta": "Falta GEMINI_API_KEY en las variables de Render"}
+    try:
+        api_key = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
+        if not api_key:
+            return {"pregunta": "", "letra": "!", "respuesta": "Falta GEMINI_API_KEY en las variables de Render"}
 
-    client = genai.Client(api_key=api_key)
+        client = genai.Client(api_key=api_key)
 
-    raw = await file.read()
-    img = Image.open(io.BytesIO(raw)).convert("RGB")
-    if img.width > 1280:
-        h = int(img.height * (1280 / img.width))
-        img = img.resize((1280, h))
+        raw = await file.read()
+        img = Image.open(io.BytesIO(raw)).convert("RGB")
+        if img.width > 1280:
+            h = int(img.height * (1280 / img.width))
+            img = img.resize((1280, h))
 
-    buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=80)
+        buf = io.BytesIO()
+        img.save(buf, format="JPEG", quality=80)
 
-    resp = client.models.generate_content(
-        model="gemini-2.5-flash",
-        contents=[
-            types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg"),
-            "Identifica la pregunta y dime la letra y respuesta correctas.",
-        ],
-        config=types.GenerateContentConfig(
-            system_instruction=PROMPT_SISTEMA,
-            response_mime_type="application/json",
-            temperature=0.1,
-        ),
-    )
-    return parsear_json_seguro(resp.text)
+        resp = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=[
+                types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg"),
+                "Identifica la pregunta y dime la letra y respuesta correctas.",
+            ],
+            config=types.GenerateContentConfig(
+                system_instruction=PROMPT_SISTEMA,
+                response_mime_type="application/json",
+                temperature=0.1,
+            ),
+        )
+        return parsear_json_seguro(resp.text)
+    except Exception as exc:
+        print(f"[ERROR /analizar]: {exc!r}")
+        return {
+            "pregunta": "",
+            "letra": "!",
+            "respuesta": "Error al consultar Gemini",
+            "error": str(exc)[:220],
+        }

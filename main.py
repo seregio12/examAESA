@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import re
 from fastapi import FastAPI, File, UploadFile
 from fastapi.responses import HTMLResponse
 from google import genai
@@ -40,11 +41,11 @@ HTML_PAGE = """<!DOCTYPE html>
 <body>
   <div class="wrap">
     <h2>Consulta en Tiempo Real</h2>
-    <video id="video" autoplay playsinline></video>
+    <video id="video" autoplay playsinline muted></video>
     <div class="controls">
-      <button id="btnSnap">Consultar ahora</button>
-      <button id="btnAuto" class="sec">Auto (3s): ON</button>
-      <button id="btnCam" class="sec">Cambiar cámara</button>
+      <button id="btnSnap" type="button">Consultar ahora</button>
+      <button id="btnAuto" type="button" class="sec">Auto (3s): ON</button>
+      <button id="btnCam" type="button" class="sec">Cambiar cámara</button>
     </div>
     <div class="card">
       <div class="muted" id="estado">Iniciando cámara...</div>
@@ -69,37 +70,58 @@ HTML_PAGE = """<!DOCTYPE html>
     let busy = false;
 
     async function startCamera() {
-      if (video.srcObject) {
-        video.srcObject.getTracks().forEach(t => t.stop());
+      try {
+        estado.textContent = "Solicitando permiso de cámara...";
+        if (video.srcObject) {
+          video.srcObject.getTracks().forEach(t => t.stop());
+        }
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode, width: { ideal: 1280 }, height: { ideal: 720 } },
+          audio: false
+        });
+        video.srcObject = stream;
+        await video.play();
+        estado.textContent = "Cámara lista. Apunta a la pregunta...";
+      } catch (e) {
+        estado.textContent = "Error de cámara: " + (e.message || e);
       }
-      const stream = await navigator.mediaDevices.getUserMedia({
-        video: { facingMode, width: { ideal: 1280 }, height: { ideal: 720 } },
-        audio: false
-      });
-      video.srcObject = stream;
-      estado.textContent = "Cámara lista";
     }
 
     async function consultar() {
-      if (busy || !video.videoWidth) return;
+      if (busy) return;
+      if (!video.videoWidth || !video.videoHeight) {
+        estado.textContent = "Esperando a que el vídeo tenga imagen...";
+        return;
+      }
+
       busy = true;
-      estado.textContent = "Consultando...";
+      estado.textContent = "Enviando imagen a Gemini...";
       try {
         canvas.width = video.videoWidth;
         canvas.height = video.videoHeight;
         canvas.getContext("2d").drawImage(video, 0, 0);
-        const blob = await new Promise(res => canvas.toBlob(res, "image/jpeg", 0.8));
+
+        const blob = await new Promise((resolve, reject) => {
+          canvas.toBlob(b => b ? resolve(b) : reject(new Error("No se pudo generar JPEG")), "image/jpeg", 0.8);
+        });
+
         const fd = new FormData();
         fd.append("file", blob, "frame.jpg");
 
         const r = await fetch("/analizar", { method: "POST", body: fd });
-        const data = await r.json();
+        const rawText = await r.text();
+
+        if (!r.ok) {
+          throw new Error("HTTP " + r.status + ": " + rawText.slice(0, 140));
+        }
+
+        const data = JSON.parse(rawText);
         letraEl.textContent = (data.letra || "?").toUpperCase();
-        preguntaEl.textContent = data.pregunta || "No detectada";
+        preguntaEl.textContent = data.pregunta || "No se detectó una pregunta clara";
         respuestaEl.textContent = data.respuesta || "-";
-        estado.textContent = "Actualizado";
+        estado.textContent = "Actualizado correctamente";
       } catch (e) {
-        estado.textContent = "Error al consultar";
+        estado.textContent = "Error: " + (e.message || e);
       } finally {
         busy = false;
       }
@@ -116,7 +138,7 @@ HTML_PAGE = """<!DOCTYPE html>
     };
 
     setInterval(() => {
-      if (autoEnabled) consultar();
+      if (autoEnabled && !busy) consultar();
     }, 3000);
 
     startCamera();
@@ -124,6 +146,25 @@ HTML_PAGE = """<!DOCTYPE html>
 </body>
 </html>
 """
+
+
+def parsear_json_seguro(texto: str) -> dict:
+    limpio = (texto or "").strip()
+    limpio = re.sub(r"^```(?:json)?\s*|\s*```$", "", limpio, flags=re.IGNORECASE | re.MULTILINE).strip()
+    try:
+        return json.loads(limpio)
+    except Exception:
+        match = re.search(r"\{.*\}", limpio, flags=re.DOTALL)
+        if match:
+            try:
+                return json.loads(match.group(0))
+            except Exception:
+                pass
+        return {
+            "pregunta": "Lectura sin formato JSON",
+            "letra": "?",
+            "respuesta": limpio[:300] or "Sin respuesta",
+        }
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -135,7 +176,7 @@ def index():
 async def analizar(file: UploadFile = File(...)):
     api_key = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
     if not api_key:
-        return {"pregunta": "", "letra": "!", "respuesta": "Falta GEMINI_API_KEY en Render"}
+        return {"pregunta": "", "letra": "!", "respuesta": "Falta GEMINI_API_KEY en las variables de Render"}
 
     client = genai.Client(api_key=api_key)
 
@@ -160,5 +201,4 @@ async def analizar(file: UploadFile = File(...)):
             temperature=0.1,
         ),
     )
-    return json.loads((resp.text or "{}").strip())
-  
+    return parsear_json_seguro(resp.text)

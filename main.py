@@ -1,0 +1,157 @@
+import io
+import json
+from fastapi import FastAPI, File, UploadFile
+from fastapi.responses import HTMLResponse
+from google import genai
+from google.genai import types
+from PIL import Image
+
+app = FastAPI()
+client = genai.Client()  # Lee GEMINI_API_KEY de las variables de entorno del servidor
+
+PROMPT_SISTEMA = """Eres un asistente que lee preguntas de examen tipo test mostradas en una pantalla a través de una cámara.
+Analiza la imagen (puede tener reflejos, inclinación o mostrar más de una pregunta; céntrate en la pregunta principal o más visible en el centro).
+Responde SIEMPRE en JSON válido con esta estructura exacta:
+{
+  "pregunta": "enunciado de la pregunta detectada",
+  "letra": "a, b, c o d",
+  "respuesta": "respuesta correcta y breve explicación"
+}
+Si no se distingue con claridad, usa "pregunta": "", "letra": "?", "respuesta": "Imagen poco clara"."""
+
+HTML_PAGE = """<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Consulta en Tiempo Real</title>
+  <style>
+    body { font-family: system-ui, sans-serif; background: #111; color: #f5f5f5; margin: 0; padding: 16px; }
+    .wrap { max-width: 720px; margin: 0 auto; }
+    video { width: 100%; border-radius: 12px; background: #000; }
+    .controls { display: flex; gap: 10px; margin: 12px 0; flex-wrap: wrap; }
+    button { padding: 10px 16px; border: 0; border-radius: 8px; font-size: 15px; cursor: pointer; background: #2563eb; color: #fff; }
+    button.sec { background: #333; }
+    .card { background: #1c1c1c; border-radius: 12px; padding: 16px; margin-top: 12px; }
+    .letra { font-size: 36px; font-weight: 800; color: #22c55e; margin: 4px 0; }
+    .muted { color: #aaa; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h2>Consulta en Tiempo Real</h2>
+    <video id="video" autoplay playsinline></video>
+    <div class="controls">
+      <button id="btnSnap">Consultar ahora</button>
+      <button id="btnAuto" class="sec">Auto (3s): ON</button>
+      <button id="btnCam" class="sec">Cambiar cámara</button>
+    </div>
+    <div class="card">
+      <div class="muted" id="estado">Iniciando cámara...</div>
+      <div class="letra" id="letra">-</div>
+      <div><strong>Pregunta:</strong> <span id="pregunta">Esperando lectura...</span></div>
+      <div style="margin-top:8px;"><strong>Respuesta:</strong> <span id="respuesta">-</span></div>
+    </div>
+    <canvas id="canvas" style="display:none;"></canvas>
+  </div>
+
+  <script>
+    const video = document.getElementById("video");
+    const canvas = document.getElementById("canvas");
+    const estado = document.getElementById("estado");
+    const letraEl = document.getElementById("letra");
+    const preguntaEl = document.getElementById("pregunta");
+    const respuestaEl = document.getElementById("respuesta");
+    const btnAuto = document.getElementById("btnAuto");
+
+    let facingMode = "environment";
+    let autoEnabled = true;
+    let busy = false;
+
+    async function startCamera() {
+      if (video.srcObject) {
+        video.srcObject.getTracks().forEach(t => t.stop());
+      }
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode, width: { ideal: 1280 }, height: { ideal: 720 } },
+        audio: false
+      });
+      video.srcObject = stream;
+      estado.textContent = "Cámara lista";
+    }
+
+    async function consultar() {
+      if (busy || !video.videoWidth) return;
+      busy = true;
+      estado.textContent = "Consultando...";
+      try {
+        canvas.width = video.videoWidth;
+        canvas.height = video.videoHeight;
+        canvas.getContext("2d").drawImage(video, 0, 0);
+        const blob = await new Promise(res => canvas.toBlob(res, "image/jpeg", 0.8));
+        const fd = new FormData();
+        fd.append("file", blob, "frame.jpg");
+
+        const r = await fetch("/analizar", { method: "POST", body: fd });
+        const data = await r.json();
+        letraEl.textContent = (data.letra || "?").toUpperCase();
+        preguntaEl.textContent = data.pregunta || "No detectada";
+        respuestaEl.textContent = data.respuesta || "-";
+        estado.textContent = "Actualizado";
+      } catch (e) {
+        estado.textContent = "Error al consultar";
+      } finally {
+        busy = false;
+      }
+    }
+
+    document.getElementById("btnSnap").onclick = consultar;
+    document.getElementById("btnCam").onclick = async () => {
+      facingMode = facingMode === "environment" ? "user" : "environment";
+      await startCamera();
+    };
+    btnAuto.onclick = () => {
+      autoEnabled = !autoEnabled;
+      btnAuto.textContent = `Auto (3s): ${autoEnabled ? "ON" : "OFF"}`;
+    };
+
+    setInterval(() => {
+      if (autoEnabled) consultar();
+    }, 3000);
+
+    startCamera();
+  </script>
+</body>
+</html>
+"""
+
+
+@app.get("/", response_class=HTMLResponse)
+def index():
+    return HTML_PAGE
+
+
+@app.post("/analizar")
+async def analizar(file: UploadFile = File(...)):
+    raw = await file.read()
+    img = Image.open(io.BytesIO(raw)).convert("RGB")
+    if img.width > 1280:
+        h = int(img.height * (1280 / img.width))
+        img = img.resize((1280, h))
+
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=80)
+
+    resp = client.models.generate_content(
+        model="gemini-2.5-flash",
+        contents=[
+            types.Part.from_bytes(data=buf.getvalue(), mime_type="image/jpeg"),
+            "Identifica la pregunta y dime la letra y respuesta correctas.",
+        ],
+        config=types.GenerateContentConfig(
+            system_instruction=PROMPT_SISTEMA,
+            response_mime_type="application/json",
+            temperature=0.1,
+        ),
+    )
+    return json.loads((resp.text or "{}").strip())

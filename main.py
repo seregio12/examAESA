@@ -1,5 +1,6 @@
 import io
 import json
+import os
 from fastapi import FastAPI, File, UploadFile
 from fastapi.responses import HTMLResponse
 from google import genai
@@ -7,7 +8,6 @@ from google.genai import types
 from PIL import Image
 
 app = FastAPI()
-client = genai.Client()  # Lee GEMINI_API_KEY de las variables de entorno del servidor
 
 PROMPT_SISTEMA = """Eres un asistente que lee preguntas de examen tipo test mostradas en una pantalla a través de una cámara.
 Analiza la imagen (puede tener reflejos, inclinación o mostrar más de una pregunta; céntrate en la pregunta principal o más visible en el centro).
@@ -133,6 +133,12 @@ def index():
 
 @app.post("/analizar")
 async def analizar(file: UploadFile = File(...)):
+    api_key = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
+    if not api_key:
+        return {"pregunta": "", "letra": "!", "respuesta": "Falta GEMINI_API_KEY en Render"}
+
+    client = genai.Client(api_key=api_key)
+
     raw = await file.read()
     img = Image.open(io.BytesIO(raw)).convert("RGB")
     if img.width > 1280:
@@ -155,3 +161,4 @@ async def analizar(file: UploadFile = File(...)):
         ),
     )
     return json.loads((resp.text or "{}").strip())
+  
